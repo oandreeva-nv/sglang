@@ -122,7 +122,12 @@ class Client:
             claim = (handle, key) if ok and handle in self.fetch_handles else None
             if claim is not None:
                 self.claims.add(claim)
-            result[key] = SimpleNamespace(success=ok, release_handle=claim)
+            result[key] = SimpleNamespace(
+                success=ok,
+                release_handle=claim,
+                status="success" if ok else "transfer_failed",
+                reason=None,
+            )
         self.results.append((handle, result))
 
     def poll_completed(self):
@@ -342,6 +347,34 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.assertEqual(refs, list(range(2051)))
         for handle in [1, 2, 3]:
             self.client.complete(handle)
+
+    def test_bounded_delivery_keeps_layers_unready_until_all_chunks_land(self):
+        self.linker._load_max_descriptors = 2
+        self.linker.load("large", self.transfer(["a", "b", "c", "d", "e"]))
+        index = self.linker.start_layer_wise_loading()
+        eventually(lambda: len(self.client.calls) == 9)
+        blocks_by_call = [call[2] for call in self.client.calls]
+        self.assertEqual([len(blocks) for blocks in blocks_by_call], [2, 2, 1] * 3)
+        for start in (0, 3, 6):
+            slots = [
+                refs[0].element_index
+                for blocks in blocks_by_call[start : start + 3]
+                for refs in blocks.values()
+            ]
+            self.assertEqual(slots, list(range(5)))
+        completion = self.linker._call(self.linker._batch_results.get, index)
+        # Leave the final chunk of layer zero outstanding while later layers land.
+        for handle in (1, 2, 4, 5, 6, 7, 8, 9):
+            self.client.complete(handle)
+        layer_ready = self.linker.layer_done_counter.futures[index]
+        eventually(lambda: all(future.done() for future in layer_ready[1:]))
+        self.assertFalse(layer_ready[0].done())
+        self.assertFalse(completion.done())
+        self.assertEqual(self.linker.num_completed_loads(), 0)
+        self.client.complete(3)
+        self.assertTrue(self.linker.finish_layer_wise_loading(index))
+        eventually(lambda: self.linker.num_completed_loads() == 1)
+        self.assertEqual(self.linker.pop_completed_load(), ["large"])
 
     def test_queued_cancel_never_starts_device_writes(self):
         """Only an unstarted, request-private transfer may return its slots."""
@@ -1643,9 +1676,221 @@ class TestKVCRRuntime(CustomTestCase):
             {"trailing_capacity_divisor": 0},
             {"trailing_capacity_divisor": True},
             {"trailing_capacity_divisor": 1.5},
+            {"pin_dram": "true"},
+            {"pin_dram": 1},
         ):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.runtime_type(self.layout, options, rank=2)
+
+    def test_pin_dram_registers_and_unregisters_chunks_and_rolls_back(self):
+        module = "sglang.srt.mem_cache.storage.kvcr.runtime"
+
+        class FakeCudaRT:
+            def __init__(self, fail_on_call=None):
+                self.fail_on_call = fail_on_call
+                self.registered = []
+                self.unregistered = []
+
+            def cudaHostRegister(self, ptr, size, flags):
+                self.registered.append((ptr, size, flags))
+                if self.fail_on_call == len(self.registered):
+                    return 2
+                return 0
+
+            def cudaHostUnregister(self, ptr):
+                self.unregistered.append(ptr)
+                return 0
+
+            def cudaGetErrorString(self, err):
+                return f"error-{err}"
+
+        # Default pin_dram=True pins every pool and unpins in reverse order on close.
+        fake_rt = FakeCudaRT()
+        with (
+            patch(module + "._cuda_runtime", return_value=fake_rt),
+            patch(module + "._try_mlock", return_value=True) as mock_mlock,
+            patch(module + "._try_munlock") as mock_munlock,
+        ):
+            runtime = self.runtime_type(
+                self.layout,
+                {
+                    "dram_size_gb": 128 / (1 << 30),
+                    "advertise_host": "127.0.0.1",
+                    "kvcr_service_socket_path": None,
+                },
+                rank=2,
+            )
+            self.assertEqual([size for _, size, _ in fake_rt.registered], [32, 96])
+            self.assertEqual([flags for _, _, flags in fake_rt.registered], [0, 0])
+            self.assertEqual(mock_mlock.call_count, 2)
+            runtime.close()
+            self.assertEqual(
+                fake_rt.unregistered,
+                [ptr for ptr, _, _ in reversed(fake_rt.registered)],
+            )
+            self.assertEqual(mock_munlock.call_count, 2)
+
+        # pin_dram=False skips CUDA registration altogether.
+        fake_rt_disabled = FakeCudaRT()
+        with patch(module + "._cuda_runtime", return_value=fake_rt_disabled):
+            runtime = self.make_runtime(
+                kvcr_service_socket_path=None, pin_dram=False
+            )
+            self.assertEqual(fake_rt_disabled.registered, [])
+            self.assertEqual(runtime._pinned_ranges, [])
+
+        # Failure on the second pool rolls back the first pool registration and closes buffers.
+        fake_rt_fail = FakeCudaRT(fail_on_call=2)
+        with (
+            patch(module + "._cuda_runtime", return_value=fake_rt_fail),
+            patch(module + "._try_mlock", return_value=True),
+            patch(module + "._try_munlock") as mock_munlock,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "cudaHostRegister failed"):
+                self.runtime_type(
+                    self.layout,
+                    {
+                        "dram_size_gb": 128 / (1 << 30),
+                        "advertise_host": "127.0.0.1",
+                        "kvcr_service_socket_path": None,
+                    },
+                    rank=2,
+                )
+            self.assertEqual(fake_rt_fail.unregistered, [fake_rt_fail.registered[0][0]])
+            self.assertEqual(mock_munlock.call_count, 1)
+
+
+class _UniformClient(Client):
+    def deliver_uniform(
+        self, keys, labels, element_indices, request_id=None, *, end_point_name=None
+    ):
+        blocks = {
+            k: (tuple(labels), int(idx), end_point_name)
+            for k, idx in zip(keys, element_indices)
+        }
+        return self._submit("deliver_uniform", blocks, request_id)
+
+    def deposit_uniform(self, keys, labels, element_indices, *, end_point_name=None):
+        blocks = {
+            k: (tuple(labels), int(idx), end_point_name)
+            for k, idx in zip(keys, element_indices)
+        }
+        return self._submit("deposit_uniform", blocks, None)
+
+
+class TestKVCRUniformBulk(CustomTestCase):
+    def setUp(self):
+        from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import (
+            KVCRDirectLinker,
+        )
+
+        self.scope = get_context().override_server_args(model_path="dummy")
+        self.scope.__enter__()
+        self.addCleanup(self.scope.__exit__, None, None, None)
+        self.group = DevicePoolGroup(
+            [
+                DevicePoolEntry(
+                    name=PoolName.KV,
+                    device_pool=None,
+                    page_size=1,
+                    rows_are_pages=True,
+                    indices_from_pool=PoolName.KV,
+                    components=[
+                        [torch.zeros((8, 4), dtype=torch.float16) for _ in range(3)],
+                        [torch.zeros((8, 4), dtype=torch.float16) for _ in range(3)],
+                    ],
+                    layer_mapping={0: 0, 1: 1, 2: 2},
+                )
+            ],
+            num_layers=3,
+            page_size=1,
+        )
+        self.client = _UniformClient()
+        self.runtime = Runtime()
+        self.runtime.client = self.client
+        module = "sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker"
+        self.patches = [
+            patch.dict(
+                "sys.modules",
+                {
+                    "kvcr.types": SimpleNamespace(
+                        RegionDescriptor=SimpleNamespace, MemoryRef=SimpleNamespace
+                    )
+                },
+            ),
+            patch(
+                module + ".resolve_hybrid_device_pool_group", return_value=self.group
+            ),
+            patch(module + ".torch.cuda.Event", side_effect=Event),
+            patch(_READY_EVENT, side_effect=Event),
+            patch(module + ".freeze_gc"),
+        ]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+        params = SimpleNamespace(
+            page_size=1,
+            token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: None),
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            tp_cache_group=None,
+            attn_tp_cache_group=None,
+        )
+        self.linker = KVCRDirectLinker(
+            SimpleNamespace(enable_linker_mla_dedup=False),
+            params,
+            components=set(),
+            extra_config={"load_layer_group": 1},
+            runtime_factory=lambda *args, **kwargs: self.runtime,
+        )
+        self.addCleanup(self.linker.close)
+
+    def transfer(self, keys, indices=None):
+        indices = list(range(len(keys))) if indices is None else indices
+        return [
+            PoolTransfer(
+                name=PoolName.KV,
+                keys=keys,
+                device_indices=torch.tensor(indices, dtype=torch.int64),
+            )
+        ]
+
+    def test_uniform_mappings_splits_duplicates_and_matches_mappings(self):
+        prepared = self.linker.layout.prepare(
+            self.transfer(["a", "b", "a"], [0, 1, 2])
+        )
+        batches = self.linker.layout.uniform_mappings(prepared, layer=(0, 1))
+        self.assertEqual(len(batches), 2)
+        labels0, keys0, elems0 = batches[0]
+        labels1, keys1, elems1 = batches[1]
+        self.assertEqual(labels0, labels1)
+        self.assertEqual(len(labels0), 4)  # 2 components x 2 layers
+        self.assertEqual(len(keys0), 2)
+        self.assertEqual(elems0.tolist(), [0, 1])
+        self.assertEqual(len(keys1), 1)
+        self.assertEqual(elems1.tolist(), [2])
+
+    def test_uniform_deliver_and_deposit_used_end_to_end(self):
+        self.linker.load("r1", self.transfer(["p0", "p1"], [0, 1]))
+        index = self.linker.start_layer_wise_loading()
+        eventually(lambda: len(self.client.calls) == 3)
+        self.assertEqual(
+            [call[1] for call in self.client.calls],
+            ["deliver_uniform", "deliver_uniform", "deliver_uniform"],
+        )
+        for handle in [1, 2, 3]:
+            self.client.complete(handle)
+        self.assertTrue(self.linker.finish_layer_wise_loading(index))
+        self.assertEqual(self.linker.pop_completed_load(), ["r1"])
+
+        self.assertTrue(self.linker.offload(self.transfer(["p0", "p1"], [0, 1])))
+        eventually(lambda: len(self.client.calls) == 4)
+        self.assertEqual(self.client.calls[3][1], "deposit_uniform")
+        self.client.complete(4)
+        eventually(lambda: self.linker.num_completed_offloads() == 1)
+        self.assertTrue(self.linker.pop_completed_offload())
 
 
 if __name__ == "__main__":

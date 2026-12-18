@@ -9,6 +9,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolGroup
 
@@ -47,6 +49,9 @@ class KVCRLayout:
         self.pool_counts: Counter[str] = Counter()
         self.trailing_counts: Counter[str] = Counter()
         self._labels: dict[PoolName, tuple[tuple[str, ...], ...]] = {}
+        self._layer_labels_cache: dict[
+            tuple[PoolName, int | tuple[int, ...] | None], tuple[str, ...] | None
+        ] = {}
         pool_sizes = {}
         geometry = []
         for entry in sorted(group.entries, key=lambda entry: str(entry.name)):
@@ -186,6 +191,94 @@ class KVCRLayout:
             )
         return tuple(prepared)
 
+    def _resolve_layer_labels(
+        self,
+        pool_name: PoolName,
+        layer: int | Sequence[int] | None,
+    ) -> tuple[str, ...] | None:
+        layer_key: int | tuple[int, ...] | None = (
+            layer if (layer is None or isinstance(layer, int)) else tuple(layer)
+        )
+        cache_key = (pool_name, layer_key)
+        cached = self._layer_labels_cache.get(cache_key)
+        if cached is not None or cache_key in self._layer_labels_cache:
+            return cached
+        entry = self.group.entry_map[pool_name]
+        components = self._labels[pool_name]
+        if layer_key is None:
+            resolved: tuple[str, ...] | None = tuple(
+                label for component in components for label in component
+            )
+        elif isinstance(layer_key, int):
+            mapped = entry.layer_mapping.get(layer_key)
+            if mapped is None:
+                resolved = None
+            else:
+                indices = (mapped,) if isinstance(mapped, int) else mapped
+                resolved = tuple(
+                    component[index] for component in components for index in indices
+                )
+        else:
+            index_list = []
+            for lyr in layer_key:
+                mapped = entry.layer_mapping.get(lyr)
+                if mapped is None:
+                    continue
+                if isinstance(mapped, int):
+                    index_list.append(mapped)
+                else:
+                    index_list.extend(mapped)
+            if not index_list:
+                resolved = None
+            else:
+                indices = tuple(dict.fromkeys(index_list))
+                resolved = tuple(
+                    component[index] for component in components for index in indices
+                )
+        self._layer_labels_cache[cache_key] = resolved
+        return resolved
+
+    def uniform_mappings(
+        self,
+        prepared: Sequence[PreparedTransfer],
+        layer: int | Sequence[int] | None = None,
+    ) -> list[tuple[tuple[str, ...], tuple[bytes, ...], np.ndarray]]:
+        """Return uniform (labels, keys, element_indices) batches without MemoryRef objects."""
+        batches: list[tuple[tuple[str, ...], tuple[bytes, ...], np.ndarray]] = []
+        for transfer in prepared:
+            if len(transfer.keys) != len(transfer.locations):
+                raise ValueError(
+                    f"KVCR pool {transfer.name} transfer has no locations."
+                )
+            labels = self._resolve_layer_labels(transfer.name, layer)
+            if not labels or not transfer.keys:
+                continue
+            entry = self.group.entry_map[transfer.name]
+            row_span = entry._row_span
+            locs = np.asarray(transfer.locations, dtype=np.int64)
+            elem_indices = locs if row_span == 1 else (locs // row_span)
+            keys = transfer.keys
+            if len(frozenset(keys)) == len(keys):
+                batches.append((labels, keys, elem_indices))
+            else:
+                # Preserve repeated keys' destinations by splitting into separate batches.
+                key_buckets: list[list[bytes]] = []
+                idx_buckets: list[list[int]] = []
+                occurrences: dict[bytes, int] = {}
+                for key, elem_idx in zip(keys, elem_indices.tolist()):
+                    bucket_idx = occurrences.get(key, 0)
+                    occurrences[key] = bucket_idx + 1
+                    if bucket_idx == len(key_buckets):
+                        key_buckets.append([])
+                        idx_buckets.append([])
+                    key_buckets[bucket_idx].append(key)
+                    idx_buckets[bucket_idx].append(elem_idx)
+                for kb, ib in zip(key_buckets, idx_buckets):
+                    batches.append(
+                        (labels, tuple(kb), np.asarray(ib, dtype=np.int64))
+                    )
+        return batches
+
     def mappings(
         self,
         prepared: Sequence[PreparedTransfer],
@@ -195,7 +288,10 @@ class KVCRLayout:
         from kvcr.types import MemoryRef
 
         batches: list[dict[bytes, list[MemoryRef]]] = []
-        occurrences: Counter[bytes] = Counter()
+        batch0: dict[bytes, list[MemoryRef]] | None = None
+        occurrences: dict[bytes, int] = {}
+        endpoint_name = self.endpoint_name
+        mem_ref_cls = MemoryRef
         for transfer in prepared:
             if len(transfer.keys) != len(transfer.locations):
                 raise ValueError(
@@ -230,17 +326,83 @@ class KVCRLayout:
                 labels = [
                     component[index] for component in components for index in indices
                 ]
-            for key, location in zip(transfer.keys, transfer.locations):
-                batch_index = occurrences[key]
-                occurrences[key] += 1
-                if batch_index == len(batches):
-                    batches.append({})
-                batches[batch_index][key] = [
-                    MemoryRef(
-                        end_point_name=self.endpoint_name,
-                        label=label,
-                        element_index=location // entry._row_span,
-                    )
-                    for label in labels
-                ]
+            if not transfer.keys:
+                continue
+            if batch0 is None:
+                batch0 = {}
+                batches.append(batch0)
+            row_span = entry._row_span
+            n_labels = len(labels)
+            if n_labels == 4:
+                l0, l1, l2, l3 = labels
+                for key, location in zip(transfer.keys, transfer.locations):
+                    elem_idx = location if row_span == 1 else location // row_span
+                    refs = [
+                        mem_ref_cls(
+                            end_point_name=endpoint_name,
+                            label=l0,
+                            element_index=elem_idx,
+                        ),
+                        mem_ref_cls(
+                            end_point_name=endpoint_name,
+                            label=l1,
+                            element_index=elem_idx,
+                        ),
+                        mem_ref_cls(
+                            end_point_name=endpoint_name,
+                            label=l2,
+                            element_index=elem_idx,
+                        ),
+                        mem_ref_cls(
+                            end_point_name=endpoint_name,
+                            label=l3,
+                            element_index=elem_idx,
+                        ),
+                    ]
+                    if key not in batch0:
+                        batch0[key] = refs
+                    else:
+                        batch_index = occurrences.get(key, 1)
+                        occurrences[key] = batch_index + 1
+                        if batch_index == len(batches):
+                            batches.append({})
+                        batches[batch_index][key] = refs
+            elif n_labels == 1:
+                l0 = labels[0]
+                for key, location in zip(transfer.keys, transfer.locations):
+                    elem_idx = location if row_span == 1 else location // row_span
+                    refs = [
+                        mem_ref_cls(
+                            end_point_name=endpoint_name,
+                            label=l0,
+                            element_index=elem_idx,
+                        )
+                    ]
+                    if key not in batch0:
+                        batch0[key] = refs
+                    else:
+                        batch_index = occurrences.get(key, 1)
+                        occurrences[key] = batch_index + 1
+                        if batch_index == len(batches):
+                            batches.append({})
+                        batches[batch_index][key] = refs
+            else:
+                for key, location in zip(transfer.keys, transfer.locations):
+                    elem_idx = location if row_span == 1 else location // row_span
+                    refs = [
+                        mem_ref_cls(
+                            end_point_name=endpoint_name,
+                            label=label,
+                            element_index=elem_idx,
+                        )
+                        for label in labels
+                    ]
+                    if key not in batch0:
+                        batch0[key] = refs
+                    else:
+                        batch_index = occurrences.get(key, 1)
+                        occurrences[key] = batch_index + 1
+                        if batch_index == len(batches):
+                            batches.append({})
+                        batches[batch_index][key] = refs
         return batches

@@ -1,15 +1,135 @@
 from __future__ import annotations
 
 import ctypes
+import ctypes.util
 import json
 import logging
 import math
 import mmap
+import os
+import resource
 import socket
 import time
 from collections import Counter, deque
 
 logger = logging.getLogger(__name__)
+
+_PIN_DRAM_CHUNK_BYTES = 4 << 30
+_LIBC = None
+
+
+def _get_libc():
+    global _LIBC
+    if _LIBC is None:
+        lib = ctypes.CDLL(
+            ctypes.util.find_library("c") or "libc.so.6", use_errno=True
+        )
+        lib.mlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.mlock.restype = ctypes.c_int
+        lib.munlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.munlock.restype = ctypes.c_int
+        _LIBC = lib
+    return _LIBC
+
+
+def _cuda_runtime():
+    try:
+        import torch
+    except ImportError:
+        return None
+    if not torch.cuda.is_available():
+        return None
+    return torch.cuda.cudart()
+
+
+def _unpin_host_ranges(cudart, ranges: list[tuple[int, int]]) -> None:
+    for ptr, size in reversed(ranges):
+        err = cudart.cudaHostUnregister(ptr)
+        rc = int(err)
+        if rc != 0:
+            logger.warning(
+                "cudaHostUnregister failed (rc=%d, %s) for ptr=%#x size=%d",
+                rc,
+                cudart.cudaGetErrorString(err),
+                ptr,
+                size,
+            )
+
+
+def _pin_host_buffer(
+    cudart, address: int, length: int, slot_size: int
+) -> list[tuple[int, int]]:
+    if length <= 0:
+        return []
+    if length <= _PIN_DRAM_CHUNK_BYTES:
+        chunk_bytes = length
+    else:
+        alignment = math.lcm(max(slot_size, 1), mmap.PAGESIZE)
+        if alignment > _PIN_DRAM_CHUNK_BYTES:
+            chunk_bytes = alignment
+        else:
+            chunk_bytes = (_PIN_DRAM_CHUNK_BYTES // alignment) * alignment
+    registered: list[tuple[int, int]] = []
+    try:
+        offset = 0
+        while offset < length:
+            chunk_len = min(chunk_bytes, length - offset)
+            ptr = address + offset
+            err = cudart.cudaHostRegister(ptr, chunk_len, 0)
+            rc = int(err)
+            if rc != 0:
+                raise RuntimeError(
+                    f"cudaHostRegister failed (rc={rc}, "
+                    f"{cudart.cudaGetErrorString(err)}) at offset={offset} "
+                    f"size={chunk_len} total={length}"
+                )
+            registered.append((ptr, chunk_len))
+            offset += chunk_len
+    except Exception:
+        _unpin_host_ranges(cudart, registered)
+        raise
+    return registered
+
+
+def _try_mlock(address: int, length: int) -> bool:
+    if length <= 0:
+        return False
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+        if soft != resource.RLIM_INFINITY and (
+            hard == resource.RLIM_INFINITY or soft < hard
+        ):
+            resource.setrlimit(resource.RLIMIT_MEMLOCK, (hard, hard))
+    except (OSError, ValueError):
+        pass
+    rc = _get_libc().mlock(ctypes.c_void_p(address), ctypes.c_size_t(length))
+    if rc != 0:
+        err = ctypes.get_errno()
+        logger.warning(
+            "KVCR DRAM mlock of %.2f GiB at %#x failed (errno=%d, %s); "
+            "buffer stays CUDA-pinned but unlocked",
+            length / (1 << 30),
+            address,
+            err,
+            os.strerror(err),
+        )
+        return False
+    return True
+
+
+def _try_munlock(address: int, length: int) -> None:
+    if length <= 0:
+        return
+    rc = _get_libc().munlock(ctypes.c_void_p(address), ctypes.c_size_t(length))
+    if rc != 0:
+        err = ctypes.get_errno()
+        logger.warning(
+            "KVCR DRAM munlock at %#x size=%d failed (errno=%d, %s)",
+            address,
+            length,
+            err,
+            os.strerror(err),
+        )
 
 
 class _TelemetryStats:
@@ -64,6 +184,7 @@ class KVCRRuntime:
             "startup_timeout_seconds": None,
             "enable_telemetry": False,
             "trailing_capacity_divisor": 1,
+            "pin_dram": True,
         }
         unknown = options.keys() - defaults.keys()
         if unknown:
@@ -73,6 +194,8 @@ class KVCRRuntime:
             raise ValueError("KVCR rank must be a nonnegative integer")
         if type(config["enable_telemetry"]) is not bool:
             raise ValueError("KVCR enable_telemetry must be a boolean")
+        if type(config["pin_dram"]) is not bool:
+            raise ValueError("KVCR pin_dram must be a boolean")
         guard_socket = config["kvcr_service_socket_path"]
         if guard_socket is not None and (
             not isinstance(guard_socket, str) or not guard_socket
@@ -150,6 +273,9 @@ class KVCRRuntime:
         self.events = deque()
         self.removals = {}
         self._buffers = []
+        self._pinned_ranges: list[tuple[int, int]] = []
+        self._mlocked_ranges: list[tuple[int, int]] = []
+        self._cudart = None
         self.client = None
         self.process_local = False
 
@@ -218,6 +344,10 @@ class KVCRRuntime:
                         raise
                     logger.warning("%s; using in-process KVCR DRAM", error)
             pools = []
+            cudart = _cuda_runtime() if config["pin_dram"] else None
+            self._cudart = cudart
+            pin_start = time.monotonic()
+            pinned_bytes = 0
             for name, size in layout.pool_layouts:
                 length = (
                     page_count
@@ -226,8 +356,37 @@ class KVCRRuntime:
                 ) * size
                 buffer = mmap.mmap(-1, length)
                 self._buffers.append(buffer)
+                if hasattr(buffer, "madvise"):
+                    if hasattr(mmap, "MADV_DONTFORK"):
+                        try:
+                            buffer.madvise(mmap.MADV_DONTFORK)
+                        except OSError:
+                            pass
+                    if hasattr(mmap, "MADV_HUGEPAGE"):
+                        try:
+                            buffer.madvise(mmap.MADV_HUGEPAGE)
+                        except OSError:
+                            pass
                 address = ctypes.addressof(ctypes.c_char.from_buffer(buffer))
+                if cudart is not None:
+                    self._pinned_ranges.extend(
+                        _pin_host_buffer(cudart, address, length, size)
+                    )
+                    pinned_bytes += length
+                    if _try_mlock(address, length):
+                        self._mlocked_ranges.append((address, length))
                 pools.append((name, address, length))
+            if cudart is not None and pinned_bytes:
+                logger.info(
+                    "KVCR DRAM rank=%d pinned %.2f GiB across %d pool(s) "
+                    "(%d CUDA registration chunks, %d mlocked) in %.2f s",
+                    rank,
+                    pinned_bytes / (1 << 30),
+                    len(pools),
+                    len(self._pinned_ranges),
+                    len(self._mlocked_ranges),
+                    time.monotonic() - pin_start,
+                )
             self.client = KVCR(
                 kvcr_config,
                 bindings,
@@ -296,6 +455,12 @@ class KVCRRuntime:
         self._close_buffers()
 
     def _close_buffers(self) -> None:
+        if self._cudart is not None and self._pinned_ranges:
+            _unpin_host_ranges(self._cudart, self._pinned_ranges)
+            self._pinned_ranges.clear()
+        while self._mlocked_ranges:
+            address, length = self._mlocked_ranges.pop()
+            _try_munlock(address, length)
         while self._buffers:
             self._buffers[-1].close()
             self._buffers.pop()

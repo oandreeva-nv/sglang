@@ -93,10 +93,18 @@ class _Confirm:
     active: int = 0
 
 
+@dataclass(frozen=True)
+class _UniformWork:
+    labels: tuple[str, ...]
+    keys: tuple[bytes, ...]
+    elem_indices: object
+    key_set: frozenset[bytes]
+
+
 @dataclass
 class _Operation:
     owner: _Batch | _Offload | _Confirm
-    keys: set[bytes]
+    keys: set[bytes] | frozenset[bytes]
     layers: tuple[int, ...] = ()
     result: object = None
     remote_probe: bool = False
@@ -378,6 +386,12 @@ class KVCRDirectLinker(UnifiedCacheLinker):
         if type(load_layer_group) is not int or load_layer_group < 1:
             raise ValueError("KVCR load_layer_group must be a positive integer")
         self._load_layer_group = load_layer_group
+        load_max_descriptors = options.pop("load_max_descriptors", None)
+        if load_max_descriptors is not None and (
+            type(load_max_descriptors) is not int or load_max_descriptors < 1
+        ):
+            raise ValueError("KVCR load_max_descriptors must be a positive integer")
+        self._load_max_descriptors = load_max_descriptors
         # TODO(upstream): remove remote_trailing_probe kill-switch once B200
         # hybrid/DSv4 A/B benchmarking confirms 1-hop trailing probe wins.
         remote_trailing_probe = options.pop("remote_trailing_probe", True)
@@ -1052,14 +1066,63 @@ class KVCRDirectLinker(UnifiedCacheLinker):
     def _layer_work(self, loads):
         num_layers = self.pool_group.num_layers
         group_size = self._load_layer_group
+        use_uniform = callable(
+            getattr(type(self._runtime.client), "deliver_uniform", None)
+        )
+        limit = self._load_max_descriptors
+        key_set_cache: dict[int, frozenset[bytes]] = {}
         for start in range(0, num_layers, group_size):
             layers = tuple(range(start, min(start + group_size, num_layers)))
             layer_arg = layers[0] if len(layers) == 1 else layers
             for load in loads:
-                for blocks in self.layout.mappings(load.transfers, layer_arg):
-                    yield layers, load.scope, blocks
+                if use_uniform:
+                    for labels, keys, elem_indices in self.layout.uniform_mappings(
+                        load.transfers, layer_arg
+                    ):
+                        n_labels = len(labels)
+                        if limit is None or len(keys) * n_labels <= limit:
+                            cache_id = id(keys)
+                            ks = key_set_cache.get(cache_id)
+                            if ks is None:
+                                ks = frozenset(keys)
+                                key_set_cache[cache_id] = ks
+                            yield (
+                                layers,
+                                load.scope,
+                                _UniformWork(labels, keys, elem_indices, ks),
+                            )
+                        else:
+                            step = max(1, limit // n_labels)
+                            for off in range(0, len(keys), step):
+                                ck = keys[off : off + step]
+                                ce = elem_indices[off : off + step]
+                                yield (
+                                    layers,
+                                    load.scope,
+                                    _UniformWork(labels, ck, ce, frozenset(ck)),
+                                )
+                else:
+                    for blocks in self.layout.mappings(load.transfers, layer_arg):
+                        for chunk in self._split_delivery(blocks):
+                            yield layers, load.scope, chunk
             # The sentinel accounts for work not yet submitted in these layers.
             yield layers, None, None
+
+    def _split_delivery(self, blocks):
+        limit = self._load_max_descriptors
+        if limit is None:
+            yield blocks
+            return
+        chunk, descriptors = {}, 0
+        for key, refs in blocks.items():
+            # KVCR resolves the source for all pieces of a key together.
+            if chunk and descriptors + len(refs) > limit:
+                yield chunk
+                chunk, descriptors = {}, 0
+            chunk[key] = refs
+            descriptors += len(refs)
+        if chunk:
+            yield chunk
 
     def offload(self, transfers, session_id=None):
         # Row conversion copies indices to CPU and waits for queued GPU work.
@@ -1123,6 +1186,25 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             )
         sizes = {region.label: region.size for region in self.layout.registrations}
         batches = []
+        if callable(getattr(type(self._runtime.client), "deposit_uniform", None)):
+            for labels, keys, elem_indices in self.layout.uniform_mappings(prepared):
+                n_labels = len(labels)
+                key_bytes = sum(sizes[lbl] for lbl in labels)
+                if (
+                    key_bytes > _MAX_DEPOSIT_BYTES
+                    or n_labels > _MAX_DEPOSIT_DESCRIPTORS
+                ):
+                    raise ValueError("KVCR page exceeds native deposit limits")
+                step = min(
+                    _MAX_DEPOSIT_BYTES // key_bytes if key_bytes > 0 else len(keys),
+                    _MAX_DEPOSIT_DESCRIPTORS // n_labels,
+                )
+                step = max(1, step)
+                for off in range(0, len(keys), step):
+                    ck = keys[off : off + step]
+                    ce = elem_indices[off : off + step]
+                    batches.append(_UniformWork(labels, ck, ce, frozenset(ck)))
+            return batches
         for blocks in self.layout.mappings(prepared):
             batch, size, descriptors = {}, 0, 0
             for key, refs in blocks.items():
@@ -1182,7 +1264,11 @@ class KVCRDirectLinker(UnifiedCacheLinker):
             return _FORWARD_WAIT_SECONDS
         return 0.0005
 
-    def _progress(self):
+    def _drain_completed(self) -> bool:
+        """Poll KVCR completions and unblock finished layers.
+
+        Returns False if uncertain DMA hazards require holding all operations.
+        """
         results = list(self._runtime.client.poll_completed())
         while self._runtime.events:
             event = self._runtime.events.popleft()
@@ -1195,10 +1281,25 @@ class KVCRDirectLinker(UnifiedCacheLinker):
         for handle, result in results:
             operation = self._operations[handle]
             operation.result = result
-            if set(result) != operation.keys or not all(
+            if result.keys() != operation.keys or not all(
                 entry.success for entry in result.values()
             ):
                 if isinstance(operation.owner, _Batch):
+                    if operation.owner.error is None:
+                        statuses = Counter(
+                            (str(entry.status), entry.reason)
+                            for entry in result.values()
+                            if not entry.success
+                        )
+                        logger.warning(
+                            "KVCR restore failed: batch=%d layers=%s keys=%d "
+                            "results=%d failures=%s",
+                            operation.owner.index,
+                            operation.layers,
+                            len(operation.keys),
+                            len(result),
+                            dict(statuses),
+                        )
                     self._fail_batch(
                         operation.owner, RuntimeError(f"KVCR delivery {handle} failed")
                     )
@@ -1208,7 +1309,7 @@ class KVCRDirectLinker(UnifiedCacheLinker):
         # Lifecycle handles may name internal copies rather than public ops.
         # Conservatively retain every accepted operation while DMA is uncertain.
         if self._hazards:
-            return
+            return False
         for handle, operation in list(self._operations.items()):
             if operation.result is None:
                 continue
@@ -1229,9 +1330,20 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                     if entry.success
                 )
             del self._operations[handle]
+        return True
+
+    def _progress(self):
+        if not self._drain_completed():
+            return
         deliveries = sum(
             isinstance(op.owner, _Batch) for op in self._operations.values()
         )
+        # Interleave poll_completed() between layer-group deliveries so early
+        # layer groups (e.g., Layers 0-3) complete and unblock the GPU forward
+        # pass while later groups are still being submitted, and yield to
+        # pending scheduler commands instead of starving them behind a full
+        # multi-group submission burst.
+        yielded = False
         for batch in self._batches:
             if not _is_ready(batch):
                 continue
@@ -1247,19 +1359,42 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                         self._complete_layer(batch, layer)
                     continue
                 started = time.perf_counter()
-                handle = self._runtime.client.deliver(blocks, request_id=scope)
+                if isinstance(blocks, _UniformWork):
+                    handle = self._runtime.client.deliver_uniform(
+                        blocks.keys,
+                        blocks.labels,
+                        blocks.elem_indices,
+                        request_id=scope,
+                        end_point_name=self.layout.endpoint_name,
+                    )
+                    n_keys = len(blocks.keys)
+                    op_keys: set[bytes] | frozenset[bytes] = blocks.key_set
+                else:
+                    handle = self._runtime.client.deliver(blocks, request_id=scope)
+                    n_keys = len(blocks)
+                    op_keys = set(blocks)
                 logger.debug(
                     "KVCR submission batch=%d layers=%s keys=%d cpu_ms=%.3f",
                     batch.index,
                     layers,
-                    len(blocks),
+                    n_keys,
                     (time.perf_counter() - started) * 1000,
                 )
-                self._operations[handle] = _Operation(batch, set(blocks), layers)
+                self._operations[handle] = _Operation(batch, op_keys, layers)
                 batch.active += 1
                 for layer in layers:
                     batch.remaining[layer] += 1
                 deliveries += 1
+                if not self._commands.empty():
+                    yielded = True
+                    break
+                if not self._drain_completed():
+                    return
+                deliveries = sum(
+                    isinstance(op.owner, _Batch) for op in self._operations.values()
+                )
+            if yielded:
+                break
         # Unblock finish_layer_wise_loading() as soon as native KVCR transfers
         # for a batch have drained (before waiting for GPU-side gather_done),
         # preserving CPU/GPU overlap while keeping _completed_loads/load.done
@@ -1325,6 +1460,15 @@ class KVCRDirectLinker(UnifiedCacheLinker):
                     blocks = next(task.work, None)
                     if blocks is None:
                         task.exhausted = True
+                    elif isinstance(blocks, _UniformWork):
+                        handle = self._runtime.client.deposit_uniform(
+                            blocks.keys,
+                            blocks.labels,
+                            blocks.elem_indices,
+                            end_point_name=self.layout.endpoint_name,
+                        )
+                        self._operations[handle] = _Operation(task, blocks.key_set)
+                        task.active += 1
                     else:
                         handle = self._runtime.client.deposit(blocks)
                         self._operations[handle] = _Operation(task, set(blocks))
